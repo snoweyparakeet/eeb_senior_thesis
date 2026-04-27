@@ -1,0 +1,871 @@
+---
+title: "EEB Senior Thesis Github"
+output: pdf_document
+date: "2026-04-27"
+---
+
+#Sets up RMarkdown knit settings (i.e. hides warnings and messages).
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+#Step 1: Load All Packages
+```{r}
+library(tidyverse)
+library(terra)
+library(sf)
+library(rnaturalearth)
+library(ebirdst)
+library(rnaturalearthhires)
+library(stringr)
+library(tidyterra)
+library(ggrepel)
+library(tigris)
+library(biscale)
+library(cowplot)
+library(spdep)
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+library(here)
+```
+
+#Step 2: Setup Mainland U.S. Map (Completed one time outside the loop)
+```{r}
+us_states <- ne_states(country = "united states of america")
+mainland <- us_states[!us_states$name %in% c("Alaska", "Hawaii", "Puerto Rico"), ]
+
+mainland_sf <- st_as_sf(mainland)
+mainland_vect <- vect(mainland_sf) 
+```
+
+#Step 3a: Defines Function (Allows for both migratory and resident species to be identified without changing every file name), crops and masks each species raster to mainland U.S. Seasonal Toggles added.
+```{r}
+process_species_raster <- function(species_code, base_dir, 
+                                   include_breeding = TRUE, 
+                                   include_nonbreeding = TRUE) {
+
+  file_resident    <- paste0(species_code, "_abundance_seasonal_year_round_mean_2023.tif")
+  file_breeding    <- paste0(species_code, "_abundance_seasonal_breeding_mean_2023.tif")
+  file_nonbreeding <- paste0(species_code, "_abundance_seasonal_nonbreeding_mean_2023.tif")
+  
+  path_res <- file.path(base_dir, file_resident)
+  path_br  <- file.path(base_dir, file_breeding)
+  path_nb  <- file.path(base_dir, file_nonbreeding)
+  
+  final_raster <- NULL
+  
+#A: Check for Resident (Year-Round)
+#Residents are present in BOTH Summer and Winter, so we use them if they exist.
+  if (file.exists(path_res)) {
+    final_raster <- rast(path_res)
+    #print(paste(species_code, ": Found Resident (Year-Round)"))
+    
+  } else {
+#B: If NOT Resident, check Migratory files based on Toggles
+    
+    layers_to_sum <- list()
+    
+#Check Breeding (Summer)
+    if (include_breeding && file.exists(path_br)) {
+      layers_to_sum[[length(layers_to_sum) + 1]] <- rast(path_br)
+    }
+    
+#Check Non-breeding (Winter)
+    if (include_nonbreeding && file.exists(path_nb)) {
+      layers_to_sum[[length(layers_to_sum) + 1]] <- rast(path_nb)
+    }
+    
+#Combine
+    if (length(layers_to_sum) > 0) {
+      #If we found both (e.g. for Total Annual), sum them. 
+      #If we only found one, it just takes that one.
+      stacked <- rast(layers_to_sum)
+      final_raster <- sum(stacked, na.rm = TRUE)
+    }
+  }
+  
+  if (is.null(final_raster)) {
+    return(NULL)
+  }
+
+#Crop & Mask to Mainland
+  if (crs(final_raster) != crs(mainland_vect)) {
+    mainland_use <- project(mainland_vect, crs(final_raster))
+  } else {
+    mainland_use <- mainland_vect
+  }
+
+  r_crop <- crop(final_raster, mainland_use)
+  r_mask <- mask(r_crop, mainland_use)
+  
+  return(r_mask)
+}
+```
+
+#Step 3b: Automated Loops & Plots, Complete AI Species Map
+```{r}
+base_directory <- here("data", "All Rasters Combined")
+
+#A: Summer (Breeding + Residents)
+#include_breeding_toggle    <- TRUE
+#include_nonbreeding_toggle <- FALSE
+
+#B: Winter (Non-breeding + Residents)
+include_breeding_toggle    <- FALSE
+include_nonbreeding_toggle <- TRUE
+
+#C: Total 
+#include_breeding_toggle    <- TRUE
+#include_nonbreeding_toggle <- TRUE
+#-------------------------------------------
+
+#Gets a list of all .tif files
+all_files <- list.files(base_directory, pattern = "\\.tif$", full.names = FALSE)
+
+#Extracts unique species codes
+extracted_codes <- sub("_.*", "", all_files)
+species_codes <- unique(extracted_codes)
+
+print(paste("Processing", length(species_codes), "species..."))
+
+#Runs the function with specified toggle
+species_stack_list <- lapply(species_codes, function(code) {
+  process_species_raster(code, base_directory, 
+                         include_breeding = include_breeding_toggle, 
+                         include_nonbreeding = include_nonbreeding_toggle)
+})
+
+#Filters out NULLs (Species that aren't present in the selected season)
+species_stack_list <- Filter(Negate(is.null), species_stack_list)
+print(paste("Successfully mapped:", length(species_stack_list), "species for this season."))
+
+final_stack <- rast(species_stack_list)
+combined <- sum(final_stack, na.rm = TRUE)
+combined_log_transformed <- log(combined + 1)
+
+season_name <- ifelse(include_breeding_toggle & include_nonbreeding_toggle, "Total Annual",
+               ifelse(include_breeding_toggle, "Abundance of HPAI Host Species: Breeding Season", "Abundance of HPAI Host Species: Non-Breeding Season"))
+
+#Projects the state vector to match the raster's CRS
+mainland_projected <- project(mainland_vect, crs(combined_log_transformed))
+
+par(mar = c(7, 4, 4, 2))
+
+plot(combined_log_transformed, 
+     main = paste(season_name, "Abundance:", length(species_stack_list), "Species"),
+     axes = TRUE, 
+     xlab = "Longitude",
+     ylab = "Latitude",
+sub = expression(paste("Values represent log-transformed abundance: ", italic(z) == ln(x + 1))),
+     cex.sub = 0.8, col.sub = "purple")
+plot(mainland_vect, add = TRUE, border = "black", lwd = 1.3)
+
+#Plots the PROJECTED state lines
+plot(mainland_projected, add = TRUE, border = "white", lwd = 0.8)
+```
+
+#Step 3c: Reformats so that poultry and HPAI species can look the same for comparison.
+```{r}
+#Defines CRS and projects the log-transformed bird raster
+target_crs <- "EPSG:5070"
+combined_projected <- project(combined_log_transformed, target_crs)
+
+#Re-projects state boundaries
+mainland_sf_aea <- st_transform(mainland_sf, target_crs)
+
+#Defines labels
+plot_title <- "Abundance of HPAI Host Species"
+plot_subtitle <- paste("eBird Data for", length(species_stack_list), "species")
+legend_label <- "Log Density\n(ln(x+1))"
+plot_caption <- "Values represent log-transformed bird relative abundance."
+
+#Plots
+HPAI_bird_plot <- ggplot() +
+  geom_spatraster(data = combined_projected, maxcell = 5e5) +
+  geom_sf(data = mainland_sf_aea, fill = NA, color = "white", linewidth = 0.3) +
+  
+  scale_fill_gradientn(colors = hcl.colors(10, "viridis", rev = FALSE),
+                       na.value = "transparent",
+                       name = legend_label) +
+  
+  theme_void() +
+  coord_sf(expand = FALSE) +
+  labs(title = plot_title,
+       subtitle = plot_subtitle,
+       caption = plot_caption) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+        plot.subtitle = element_text(hjust = 0.5, size = 11),
+        plot.caption = element_text(hjust = 0.5, size = 9),
+        legend.position = "bottom")
+
+print(HPAI_bird_plot)
+
+ggsave("HPAI_OG_Plot.png", 
+       plot = HPAI_bird_plot, 
+       width = 8, 
+       height = 6, # A tall height (12 inches) ensures states are spaced out
+       dpi = 300)
+```
+
+#Step 4a: HPAI Host Species Abundance at State-level.
+```{r}
+combined_aea <- project(combined, target_crs)
+mainland_sf_aea <- st_transform(mainland_sf, target_crs)
+
+#Extracts total HPAI abundance per state
+state_totals <- terra::extract(combined_aea, vect(mainland_sf_aea), fun = sum, na.rm = TRUE)
+
+#Calculates exact state area in km2 using the projected spatial object
+state_areas_m2 <- st_area(mainland_sf_aea)
+state_areas_km2 <- as.numeric(state_areas_m2) / 1e6
+
+state_data <- data.frame(
+  state = mainland_sf_aea$name,
+  total_abundance = state_totals[, 2],
+  area_sqkm = state_areas_km2
+)
+
+#Calculates Density: Birds per 1000 km^2
+state_data <- state_data %>%
+  mutate(
+    density_per_1000km2 = (total_abundance / area_sqkm) * 1000
+  )
+
+hpai_viridis_bar <- ggplot(state_data, aes(x = reorder(state, density_per_1000km2), 
+                                           y = density_per_1000km2, 
+                                           fill = density_per_1000km2)) +
+  geom_bar(stat = "identity") +
+  scale_fill_viridis_c(option = "viridis", name = "Density\n(per 1000 km²)") + 
+  coord_flip() + 
+  theme_minimal() +
+  labs(
+    title = "HPAI Host Density by State",
+    subtitle = paste("Based on", length(species_stack_list), "Host Species"),
+    x = "US State",
+    y = "Relative Abundance (per 1,000 km²)"
+  ) +
+  theme(
+    axis.text.y = element_text(size = 7),
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "right"
+  )
+
+print(hpai_viridis_bar)
+
+ggsave("HPAI_State_Density_Plot.png", 
+       plot = hpai_viridis_bar, 
+       width = 8, 
+       height = 12, #A tall height ensures states are spaced out
+       dpi = 300)
+```
+
+#Step 4b: Calculate Area and State Density for HPAI host species
+```{r}
+#Calculates the log-log linear model to find outliers
+model_log <- lm(log10(total_abundance + 1) ~ log10(area_sqkm + 1), data = state_data, na.action = na.exclude)
+
+state_data$residuals_log <- resid(model_log)
+
+#Labels the top 5 states with the highest overall abundance 
+#And the top 5 states that are above the log-log line of best fit
+state_data <- state_data %>%
+  mutate(
+    outlier_label = ifelse(rank(desc(total_abundance)) <= 10 | rank(desc(residuals_log)) <= 10, state, "")
+  )
+
+hpai_scatter_labeled <- ggplot(state_data, aes(x = area_sqkm, 
+                                               y = total_abundance, 
+                                               color = total_abundance)) +
+  geom_point(size = 3, alpha = 0.8) + 
+  geom_smooth(method = "lm", color = "black", se = TRUE) + 
+  scale_color_viridis_c(option = "viridis", name = "Total\nAbundance") +
+  
+  #Log-log scales
+  scale_x_log10(labels = scales::comma) + 
+  scale_y_log10(labels = scales::comma) +
+
+  #The ggrepel function that adds the labels to the outliers
+  geom_text_repel(aes(label = outlier_label), 
+                  color = "black",       
+                  size = 3.5,            
+                  box.padding = 0.6,     
+                  point.padding = 0.3,   
+                  max.overlaps = Inf) +  
+  
+  theme_minimal() +
+  labs(
+    title = "HPAI Host Abundance vs. Total Area (Log Scale)",
+    subtitle = "Highlights states with the highest abundance and largest positive residuals",
+    x = "Total Area (km²) [Log10 Scale]",
+    y = "Total Estimated Abundance [Log10 Scale]"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    legend.position = "right"
+  )
+
+print(hpai_scatter_labeled)
+
+ggsave("HPAI_Abundance_vs_Area_Plot_Log.png", 
+       plot = hpai_scatter_labeled, 
+       width = 8, 
+       height = 12, 
+       dpi = 300)
+```
+
+#Step 5a: Loads EPA Poultry Data, combines, & calculates intensity
+```{r}
+#Loads the two shapefiles
+broilers_sf <- st_read('/Users/rampayge/Downloads/Princeton/Senior Thesis/Meta-Analysis/Poultry/Broiler_chickens_-_Number_of_heads/Broiler_chickens_-_Number_of_heads.shp')
+layers_sf <- st_read('/Users/rampayge/Downloads/Princeton/Senior Thesis/Meta-Analysis/Poultry/Egglayer_chickens_-_Number_of_heads/layers.shp')
+
+broilers_sf <- st_read(here(
+  "data", "poultry", "Broiler_chickens_-_Number_of_heads", 
+  "Broiler_chickens_-_Number_of_heads.shp"
+))
+
+layers_sf <- st_read(here(
+  "data", "poultry", "Egglayer_chickens_-_Number_of_heads", 
+  "layers.shp"
+))
+
+#Fixes -999 issue
+broilers_sf$total_head[broilers_sf$total_head == -999] <- NA
+layers_sf$total_head[layers_sf$total_head == -999] <- NA
+
+#Drops geometry from layers
+layers_data <- st_drop_geometry(layers_sf) %>%
+  select(state, county, layer_head = total_head)
+
+#Joins datasets and calculates total chickens
+poultry_counties <- broilers_sf %>%
+  rename(broiler_head = total_head) %>%
+  left_join(layers_data, by = c("state", "county")) %>%
+  mutate(total_chickens = broiler_head + layer_head) %>%
+  filter(!is.na(total_chickens)) %>%
+  st_transform(5070)
+
+#Calculates County Area and Chicken Intensity
+poultry_counties <- poultry_counties %>%
+  mutate(
+    area_sqkm = as.numeric(st_area(.)) / 1e6,
+    chicken_intensity = total_chickens / area_sqkm
+  )
+```
+
+#Step 5b: EPA Chicken Data Map
+```{r}
+#Maps the log-transformed intensity 
+poultry_counties$log_chicken <- log(poultry_counties$chicken_intensity + 1)
+
+#Defines labels
+plot_title <- "Poultry Intensity by County"
+plot_subtitle <- "EPA EnviroAtlas Data (Broilers & Layers)"
+legend_label <- "Log Intensity\n(ln(x+1))" 
+plot_caption <- "Values represent log-transformed birds per square kilometer."
+
+#Plots using geom_sf 
+chicken_epa_plot <- ggplot() +
+  #color = NA removes the borders around every single county so it doesn't look like a black blob
+  geom_sf(data = poultry_counties, aes(fill = log_chicken), color = NA) +
+  
+#Adds the state borders on top using the mainland_sf_aea object
+  geom_sf(data = mainland_sf_aea, fill = NA, color = "gray30", linewidth = 0.3) +
+  
+  scale_fill_gradientn(colors = hcl.colors(10, "YlOrRd", rev = TRUE), 
+                       na.value = "transparent", 
+                       name = legend_label) +
+  
+  theme_void() +
+  coord_sf(expand = FALSE) +
+  labs(title = plot_title,
+       subtitle = plot_subtitle,
+       caption = plot_caption) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+        plot.subtitle = element_text(hjust = 0.5, size = 11),
+        plot.caption = element_text(hjust = 0.5, size = 9),
+        legend.position = "bottom")
+
+print(chicken_epa_plot)
+
+ggsave("Chicken_EPA_Plot.png", 
+       plot = chicken_epa_plot, 
+       width = 8, 
+       height = 6, 
+       dpi = 300)
+```
+
+#Step 6a: Calculate HPAI Bird Intensity using EPA County Boundaries
+```{r}
+#Converts the sf object to a terra SpatVector for extraction
+poultry_vect <- vect(poultry_counties)
+
+#Extracts total HPAI abundance per county 
+# (Uses 'combined_aea' which was created in  original eBird mapping steps)
+hpai_extraction <- terra::extract(combined_aea, poultry_vect, fun = sum, na.rm = TRUE)
+
+#Adds HPAI totals to the spatial dataframe and calculate HPAI intensity
+poultry_counties <- poultry_counties %>%
+  mutate(
+    total_hpai = hpai_extraction[, 2],
+    hpai_intensity = total_hpai / area_sqkm
+  ) %>%
+  #Filter out any lingering NAs
+  filter(!is.na(hpai_intensity))
+```
+
+#Step 6b: Calculate Risk Index & Plot High-Risk Interface (Top Right Quadrant)
+```{r}
+#Ensures the Risk Index and Z-scores are calculated
+poultry_counties <- poultry_counties %>%
+  mutate(
+    log10_chicken = log10(chicken_intensity + 1),
+    log10_hpai = log10(hpai_intensity + 1),
+    risk_index = log10_chicken * log10_hpai,
+    pretty_name = paste(str_to_title(county), str_to_title(state), sep = ", ")
+  )
+
+#Calculates Z-score based on the whole commercial dataset
+mean_risk <- mean(poultry_counties$risk_index, na.rm = TRUE)
+sd_risk <- sd(poultry_counties$risk_index, na.rm = TRUE)
+
+poultry_counties <- poultry_counties %>%
+  mutate(z_score_risk = (risk_index - mean_risk) / sd_risk)
+
+#Creates the label specifically for the "Top 28" (Z > 4)
+poultry_counties <- poultry_counties %>%
+  mutate(
+    z4_label = ifelse(z_score_risk > 4, pretty_name, "")
+  )
+
+#Filters for the scatter plot (keeping the 10k chicken commercial filter)
+commercial_plot_data <- poultry_counties %>%
+  filter(total_chickens >= 10000)
+
+#Builds the plot
+intensity_plot_target <- ggplot(commercial_plot_data, aes(x = chicken_intensity, 
+                                                         y = hpai_intensity, 
+                                                         color = hpai_intensity)) + 
+  geom_point(size = 2, alpha = 0.7) + 
+  geom_smooth(method = "lm", color = "yellow", se = TRUE, linetype = "dashed") + 
+  scale_color_viridis_c(option = "viridis", name = "HPAI\nIntensity") + 
+  scale_x_log10(labels = scales::comma) + 
+  scale_y_log10(labels = scales::comma) +
+  
+  #Labels all 28 counties
+  geom_label_repel(aes(label = z4_label), 
+                   fill = "white",
+                   color = "black", 
+                   size = 2.5, # Slightly smaller text to fit all 28 labels
+                   box.padding = 0.5, 
+                   point.padding = 0.3, 
+                   max.overlaps = Inf) +  
+  
+  theme_minimal() +
+  labs(
+    title = "Identification of Extreme-Risk Interfaces (Z > 4)",
+    subtitle = "Labels correspond to the 28 statistically significant outliers identified in the Z-score analysis",
+    x = "Commercial Poultry Intensity (Chickens / km²) [Log10 Scale]",
+    y = "HPAI Host Intensity (HPAI Birds / km²) [Log10 Scale]"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    legend.position = "right"
+  )
+
+print(intensity_plot_target)
+
+#For vertical graph
+ggsave("Scatter_TopRight_Hotspots_Synced.png", 
+       plot = intensity_plot_target, 
+       width = 8, height = 8, units = "in", dpi = 300)
+```
+
+#Step 6c: HPAI Host Abundance vs. County Area
+```{r}
+#Calculates log-log residuals (adding +1 to avoid the 'Inf' error)
+#Uses 'total_hpai' which  extracted into the poultry_counties dataset earlier
+model_log_area <- lm(log10(total_hpai + 1) ~ log10(area_sqkm + 1), data = poultry_counties)
+poultry_counties$res_area <- resid(model_log_area)
+
+#Labels the top 10 counties that sit furthest above the trendline
+poultry_counties <- poultry_counties %>%
+  mutate(
+    outlier_label_area = ifelse(rank(desc(res_area)) <= 10, pretty_name, "")
+  )
+
+#Plots with geom_text_repel 
+hpai_county_area_plot <- ggplot(poultry_counties, aes(x = area_sqkm, 
+                                                      y = total_hpai, 
+                                                      color = total_hpai)) +
+  geom_point(size = 1.5, alpha = 0.6) + 
+  geom_smooth(method = "lm", color = "white", se = TRUE) + 
+  scale_color_viridis_c(option = "viridis", name = "Total\nAbundance") +
+  
+  #Log10 scale 
+  scale_x_log10(labels = scales::comma) + 
+  scale_y_log10(labels = scales::comma) +
+  
+  #Add labels for the top 10 residuals 
+  geom_text_repel(aes(label = outlier_label_area), 
+                  color = "black", 
+                  size = 3, 
+                  max.overlaps = Inf) +
+  
+  theme_minimal() +
+  labs(
+    title = "HPAI Host Abundance vs. County Area (Log Scale)",
+    subtitle = "Identifying localized hotspots with largest positive residuals",
+    x = "County Area (km²) [Log10 Scale]",
+    y = "Total Estimated HPAI Abundance [Log10 Scale]"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    legend.position = "right"
+  )
+
+print(hpai_county_area_plot)
+
+ggsave("Hpai_County_Area_Log_New.png", 
+       plot = hpai_county_area_plot, 
+       width = 10, 
+       height = 8, 
+       dpi = 300)
+```
+
+#Step 6d: HPAI Hosts & Poultry Side by Side Plot
+```{r}
+#install.packages("patchwork")
+library(patchwork)
+
+#Takes two existing plots and adds them together
+side_by_side_map <- HPAI_bird_plot + chicken_epa_plot +
+  
+  plot_annotation(
+    title = "Geographic Distribution: HPAI Host vs. Poultry Operations",
+    subtitle = "Comparing wild host density (left) to domestic poultry intensity (right)",
+    theme = theme(
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 18),
+      plot.subtitle = element_text(hjust = 0.5, size = 14)
+    )
+  ) & 
+  theme(legend.position = "bottom")
+
+print(side_by_side_map)
+
+ggsave("HPAI_vs_Poultry_SideBySide_Map.png", 
+       plot = side_by_side_map, 
+       width = 16,  #Double the width since it's two maps
+       height = 7, 
+       dpi = 300)
+```
+
+#Step 7a: Calculate Risk Index and Extract Top 10 Counties (Poultry & HPAI Hosts)
+```{r}
+#Sorts by the highest risk index and take the top 10
+top_10_danger <- poultry_counties %>%
+  arrange(desc(risk_index)) %>%
+  slice_head(n = 10) %>%
+  
+  #Selects just the columns needed to read in the console
+  select(pretty_name, chicken_intensity, hpai_intensity, risk_index) %>%
+  
+  st_drop_geometry()
+
+print(top_10_danger)
+```
+
+#Step 7b: Calculate Risk Index and Extract Top 10 States (Poultry & HPAI Hosts)
+```{r}
+#Groups county data by state and summarizes the totals
+state_risk_data <- poultry_counties %>%
+  #Drops the spatial geometry so the grouping and math runs instantly
+  st_drop_geometry() %>% 
+  group_by(state) %>%
+  summarize(
+    state_total_chickens = sum(total_chickens, na.rm = TRUE),
+    state_total_hpai = sum(total_hpai, na.rm = TRUE),
+    state_area_sqkm = sum(area_sqkm, na.rm = TRUE)
+  ) %>%
+  
+  #Calculates State-Level Intensities
+  mutate(
+    state_chicken_intensity = state_total_chickens / state_area_sqkm,
+    state_hpai_intensity = state_total_hpai / state_area_sqkm,
+    
+    #Calculates the Risk Index (using same log10 method)
+    log10_state_chicken = log10(state_chicken_intensity + 1),
+    log10_state_hpai = log10(state_hpai_intensity + 1),
+    state_risk_index = log10_state_chicken * log10_state_hpai
+  ) %>%
+  
+  #Sorts from highest risk to lowest
+  arrange(desc(state_risk_index))
+
+#Slices the top 5 and formats for reading
+top_10_danger_states <- state_risk_data %>%
+  slice_head(n = 10) %>%
+  # Select just the columns we want to see in the console
+  select(state, state_chicken_intensity, state_hpai_intensity, state_risk_index)
+
+print(top_10_danger_states)
+```
+
+#Step 8a: Bivariate Choropleth Map (HPAI vs Poultry Risk)
+```{r}
+#Creates the Bivariate Classes (3x3 grid based on quantiles)
+biv_data <- bi_class(poultry_counties, 
+                     x = log10_chicken, 
+                     y = log10_hpai, 
+                     style = "quantile", 
+                     dim = 3)
+
+#Builds the Bivariate Map
+biv_map <- ggplot() +
+  geom_sf(data = biv_data, aes(fill = bi_class), color = NA, show.legend = FALSE) +
+  
+  #Plugs the "BlueOr" preset directly into the palette
+  bi_scale_fill(pal = "BlueOr", dim = 3) + 
+  
+  #Overlays state borders 
+  geom_sf(data = mainland_sf_aea, fill = NA, color = "black", linewidth = 0.3) +
+  
+  theme_void() +
+  coord_sf(expand = FALSE) +
+  labs(
+    title = "Bivariate Risk: HPAI Hosts and Poultry",
+    subtitle = "Darkest regions indicate overlapping high-density populations"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 18),
+    plot.subtitle = element_text(hjust = 0.5, size = 14)
+  )
+
+#Builds the Bivariate Legend 
+biv_legend <- bi_legend(pal = "BlueOr",
+                        dim = 3,
+                        xlab = "Higher Poultry Density ",
+                        ylab = "Higher Wild Host Density ",
+                        size = 9)
+
+#Combine Maps and Legend using cowplot
+final_bivariate_plot <- ggdraw() +
+  draw_plot(biv_map, 0, 0, 1, 1) +
+  draw_plot(biv_legend, 0.05, 0.05, 0.25, 0.25) 
+
+print(final_bivariate_plot)
+
+ggsave("Bivariate_HPAI_Poultry_BlueOr.png", plot = final_bivariate_plot, width = 12, height = 8, dpi = 300)
+```
+
+#Step 9a: Statistical Validation (Spearman's Rank & Moran's I)
+```{r}
+#Test 1: Spearman's Rank Correlation
+#Uses the log-transformed variables to test if they statistically correlate
+spearman_test <- cor.test(poultry_counties$log10_chicken, 
+                         poultry_counties$log10_hpai, 
+                         method = "spearman", 
+                         exact = FALSE)
+
+print("--- SPEARMAN'S RANK CORRELATION (HPAI vs Poultry) ---")
+print(spearman_test)
+
+#Test 2: Global Moran's I (Spatial Clustering Test)
+poultry_clean <- st_make_valid(poultry_counties)
+
+#Defines neighboring counties
+#poly2nb looks at the county boundaries and creates a web of connections
+county_neighbors <- poly2nb(poultry_clean)
+
+#Assigns spatial weights to those neighbors
+spatial_weights <- nb2listw(county_neighbors, style = "W", zero.policy = TRUE)
+
+moran_result <- moran.test(poultry_clean$risk_index, 
+                           spatial_weights, 
+                           zero.policy = TRUE)
+
+print(moran_result)
+```
+
+#Step 10a: High & extreme outliers for Risk Index
+```{r}
+#Calculatea z-scores for the Risk Index
+poultry_counties <- poultry_counties %>%
+  mutate(
+    mean_risk = mean(risk_index, na.rm = TRUE),
+    sd_risk = sd(risk_index, na.rm = TRUE),
+    z_score_risk = (risk_index - mean_risk) / sd_risk
+  )
+
+#Filters for the outliers (e.g., > 3 standard deviations above the mean)
+high_risk_counties <- poultry_counties %>%
+  filter(z_score_risk > 3) %>%
+  arrange(desc(z_score_risk)) %>%
+  select(pretty_name, risk_index, z_score_risk) %>%
+  st_drop_geometry()
+
+print(high_risk_counties)
+
+#Checks for Z > 4 
+extreme_risk_counties <- poultry_counties %>%
+  filter(z_score_risk > 4) %>%
+  arrange(desc(z_score_risk)) %>%
+  select(pretty_name, risk_index, z_score_risk) %>%
+  st_drop_geometry()
+
+print(extreme_risk_counties)
+```
+
+#Step 10b: State-Level Footprint of Extreme-Vulnerable Counties (Z > 4)
+```{r}
+z4_state_footprint <- poultry_counties %>%
+  #1.Isolates only the Top 28 counties
+  filter(z_score_risk > 4) %>%
+  #Drops geometry so the math runs quickly
+  st_drop_geometry() %>%
+  #2.Groups by state
+  group_by(state) %>%
+  #3.Calculates both the count AND the true area footprint
+  summarize(
+    county_count = n(),
+    total_risk_area_sqkm = sum(area_sqkm, na.rm = TRUE)
+  ) %>%
+  #4.Calculates what percentage of the national Top 28 area this state makes up
+  mutate(
+    pct_of_national_risk_footprint = (total_risk_area_sqkm / sum(total_risk_area_sqkm)) * 100
+  ) %>%
+  #5.Ranks the states by AREA, not count!
+  arrange(desc(total_risk_area_sqkm))
+
+print("--- GEOGRAPHIC FOOTPRINT OF Z > 4 RISK BY STATE ---")
+print(z4_state_footprint)
+```
+
+#Step 10c: State-Level Footprint of High-Vulnerable Counties (Z > 3)
+```{r}
+z3_state_footprint <- poultry_counties %>%
+  #1.Isolates only the Top 28 counties
+  filter(z_score_risk > 3) %>%
+  st_drop_geometry() %>%
+  #2.Groups by state
+  group_by(state) %>%
+  #3.Calculates both the count and the true area footprint
+  summarize(
+    county_count = n(),
+    total_risk_area_sqkm = sum(area_sqkm, na.rm = TRUE)
+  ) %>%
+  #4.Calculates what percentage of the national Top 28 area this state makes up
+  mutate(
+    pct_of_national_risk_footprint = (total_risk_area_sqkm / sum(total_risk_area_sqkm)) * 100
+  ) %>%
+  #5.Ranks the states by area
+  arrange(desc(total_risk_area_sqkm))
+
+print(z3_state_footprint)
+```
+
+#Step 11a: The Flyway Intersection Map
+```{r}
+#Loads flyway shapefile 
+flyways_sf <- st_read(here("data", "FWS_HQ_MB_Waterfowl_Flyway_Boundaries_3504353915539619889", "Waterfowl_Flyways.shp"))
+
+#Ensures both datasets are in the same projection (Albers Equal Area)
+flyways_sf <- st_transform(flyways_sf, 5070)
+poultry_counties <- st_transform(poultry_counties, 5070)
+
+#Filters for "Top 28" (Z > 4)
+top_28_sf <- poultry_counties %>%
+  filter(z_score_risk > 3)
+
+flyway_overlay_plot <- ggplot() +
+  #Layer 1: Flyways (Colored by 'name')
+  geom_sf(data = flyways_sf, aes(fill = NAME), alpha = 0.3, color = "gray80", size = 0.2) +
+  
+  #Layer 2: US State Borders 
+  geom_sf(data = us_states, fill = NA, color = "white", size = 0.2) +
+  
+  #Layer 3: Top 28 Counties
+  geom_sf(data = top_28_sf, fill = "darkred", color = "darkred", size = 0.4) +
+  
+  #Contiguous US (Albers Projection coordinates)
+  coord_sf(xlim = c(-2500000, 2500000), ylim = c(200000, 3200000)) +
+  
+  scale_fill_viridis_d(option = "mako", name = "Migratory\nFlyway") +
+  theme_void() +
+  labs(
+    title = "Risk Hotspots and Migratory Flyways",
+    subtitle = "Red points indicate 'extreme risk' interfaces (Z > 4) within major avian corridors",
+    caption = "Mainland US: Administrative flyway boundaries overlaid with modeled poultry-wild host interfaces."
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, hjust = 0.5),
+    legend.position = "right"
+  )
+
+print(flyway_overlay_plot)
+
+ggsave("flyway_overlay_plot2.png", plot = flyway_overlay_plot, width = 12, height = 8, dpi = 300)
+```
+
+#Step 11b: Atlas of Top 28 Counties
+```{r}
+extreme_hotspots <- biv_data %>% filter(z_score_risk > 4) %>% arrange(desc(z_score_risk))
+
+all_plots <- list()
+
+unique_states <- unique(extreme_hotspots$state)
+
+for (st in unique_states) {
+  message(paste("Processing state:", st))
+  
+  st_code <- state.abb[match(str_to_title(st), state.name)] 
+  state_gdb <- here("data", "Watersheds", paste0(st_code, "_geodatabase_wetlands.gdb"))
+  
+  #Load NWI
+  state_nwi <- st_read(dsn = state_gdb, layer = paste0(st_code, "_Wetlands")) %>% 
+    st_transform(5070) %>% st_make_valid()
+  
+  #Z > 4 counties for each state
+  state_counties <- extreme_hotspots %>% filter(state == st)
+  
+  for (i in 1:nrow(state_counties)) {
+    current_county <- state_counties[i, ]
+    
+    county_bbox <- st_as_sfc(st_bbox(current_county))
+    wetlands_cropped <- st_crop(state_nwi, county_bbox)
+    county_wetlands <- suppressWarnings(st_intersection(wetlands_cropped, current_county))
+    
+    p <- ggplot() +
+      geom_sf(data = current_county, aes(fill = bi_class), color = "black", linewidth = 0.4) +
+      bi_scale_fill(pal = "BlueOr", dim = 3) + 
+      geom_sf(data = county_wetlands, fill = "#ADD8E6", color = "#ADD8E6", linewidth = 0.01) +
+      coord_sf(crs = 5070) +
+      theme_void() +
+      labs(title = current_county$pretty_name) + # Just the name for the grid
+      theme(plot.title = element_text(size = 10, face = "bold", hjust = 0.5),
+            legend.position = "none")
+    
+    all_plots[[current_county$pretty_name]] <- p
+  }
+}
+
+final_legend <- bi_legend(pal = "BlueOr", dim = 3, 
+                          xlab = "High Poultry ", ylab = "High Wild Host ", 
+                          size = 8)
+
+atlas_grid <- wrap_plots(all_plots, ncol = 5) + 
+  plot_annotation(
+    title = "Atlas of Extreme Risk Interfaces (Z > 4.0)",
+    subtitle = "Blue Fill: NWI Wetlands | Bivariate Colors: Poultry x Wild Host Intensity",
+    theme = theme(plot.title = element_text(size = 22, face = "bold", hjust = 0.5))
+  )
+
+final_atlas <- atlas_grid + final_legend + plot_layout(widths = c(1, 0.2))
+
+ggsave("HPAI_Extreme_Risk_Atlas_Grid.png", final_atlas, width = 16, height = 20, dpi = 300)
+```
